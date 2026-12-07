@@ -182,9 +182,14 @@ class WaguriBot(commands.Bot):
         await ensure_ollama_running(self.settings)
         if self.settings.ai_provider in {"ollama", "auto"}:
             asyncio.create_task(warmup_ollama_model(self.settings))
-        if self.settings.health_port > 0:
+        if self.settings.health_port > 0 and self._health_runner is None:
             await self._start_health_server(self.settings.health_port)
         self._register_commands()
+
+    async def start_health_server_if_needed(self) -> None:
+        """Start the HTTP health server once if HEALTH_PORT/PORT is configured."""
+        if self.settings.health_port > 0 and self._health_runner is None:
+            await self._start_health_server(self.settings.health_port)
 
     async def _start_health_server(self, port: int) -> None:
         app = web.Application()
@@ -639,6 +644,58 @@ class WaguriBot(commands.Bot):
                 await message.channel.send(chunk)
 
 
+async def start_standalone_health_server(settings: Settings) -> web.AppRunner | None:
+    """Start HTTP health server before Discord login so cloud hosts keep the container alive."""
+    if settings.health_port <= 0:
+        return None
+    app = web.Application()
+
+    async def health(_: web.Request) -> web.Response:
+        return web.Response(text=f"{settings.bot_name} is online 🌸")
+
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=settings.health_port)
+    await site.start()
+    logger.info("Health server đang lắng nghe tại port %d (phục vụ chạy 24/7).", settings.health_port)
+    return runner
+
+
+async def run_bot_with_backoff(settings: Settings) -> None:
+    """Run Discord bot with smart backoff when shared cloud IPs hit Discord 429 rate limits."""
+    health_runner = await start_standalone_health_server(settings)
+    delay = 60
+    try:
+        while True:
+            bot = WaguriBot(settings)
+            bot._health_runner = health_runner
+            try:
+                async with bot:
+                    await bot.start(settings.discord_token)
+                break
+            except discord.LoginFailure:
+                raise
+            except discord.HTTPException as exc:
+                if exc.status == 429:
+                    logger.warning(
+                        "IP của server Cloud đang bị Discord giới hạn tạm thời (429). "
+                        "Đợi %d giây rồi tự kết nối lại (không spam restart)...",
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 300)
+                    continue
+                raise
+            finally:
+                # Keep standalone health_runner alive across retries
+                bot._health_runner = None
+    finally:
+        if health_runner is not None:
+            await health_runner.cleanup()
+
+
 def main() -> None:
     settings = load_settings()
     if not settings.discord_token or settings.discord_token == "your_discord_bot_token_here":
@@ -646,8 +703,7 @@ def main() -> None:
             "Bạn chưa điền DISCORD_TOKEN vào file .env! "
             "Hãy mở file .env rồi dán token bot Discord vào nhé."
         )
-    bot = WaguriBot(settings)
-    bot.run(settings.discord_token)
+    asyncio.run(run_bot_with_backoff(settings))
 
 
 if __name__ == "__main__":
